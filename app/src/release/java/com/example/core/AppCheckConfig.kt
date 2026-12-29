@@ -16,13 +16,21 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
  */
 fun configureAppCheck(context: Context, @Suppress("UNUSED_PARAMETER") intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        val appContext = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appContext).isEmpty()) {
+            val app = FirebaseApp.initializeApp(appContext)
+            if (app == null) {
+                Log.e(
+                    TAG,
+                    "FirebaseApp.initializeApp returned null. Verify app/google-services.json matches '${appContext.packageName}'.",
+                )
+                return
+            }
         }
 
-        val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
+        val resId = appContext.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", appContext.packageName)
         if (resId != 0) {
-            val siteKey = context.getString(resId)
+            val siteKey = appContext.getString(resId)
             if (siteKey.isNotBlank()) {
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     RecaptchaAppCheckProviderFactory.getInstance(siteKey),

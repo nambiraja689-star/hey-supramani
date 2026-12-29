@@ -143,15 +143,16 @@ object OfflineCommandParser {
             .trim()
         if (text.isBlank()) return null
 
-        // Stop listening commands
-        if (listOf("stop listening", "niruthu", "pothum", "podhum", "thoongu", "go to sleep", "நிறுத்து", "போதும்")
-            .any { text.contains(it) }
-        ) {
+        // Stop listening / end conversation commands (keep "sound off" / "mute" for volume control)
+        val isConversationStop = ChatComposeFlow.isConversationExit(text) ||
+            listOf("stop listening", "niruthu", "pothum", "podhum", "thoongu", "go to sleep", "நிறுத்து", "போதும்")
+                .any { text.contains(it) }
+        if (isConversationStop) {
             return AiDecision(
                 intent = "command",
                 category = CommandCategory.STOP,
                 action = DeviceAction.StopListening,
-                reply = "Sari, listening stop panren. Thevai patta 'Hey Supramani' nu koopidunga.",
+                reply = "Sari, conversation off panren. Thevai patta 'Hey Supramani' nu koopidunga.",
                 requiresConfirmation = false,
                 confirmationPrompt = null,
                 clarificationQuestion = null,

@@ -35,15 +35,20 @@ import com.example.R
 import com.example.ai.SupramaniAiBrain
 import com.example.core.AssistantPreferences
 import com.example.core.BackgroundDiagnostics
+import com.example.core.ChatComposeFlow
+import com.example.core.ChatFlowResult
+import com.example.core.ChatFlowState
 import com.example.core.CommandStatus
 import com.example.core.DeviceAction
 import com.example.core.OfflineCommandParser
 import com.example.core.PreferencesRepository
+import com.example.core.VoiceLanguage
 import com.example.core.WakeDetectionResult
 import com.example.core.WakeEngineMode
 import com.example.data.AppDatabase
 import com.example.data.HistoryEntity
 import com.example.data.HistoryRepository
+import com.example.device.ContactResolver
 import com.example.device.DeviceActionExecutor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,7 +92,7 @@ class WakeWordService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val aiBrain = SupramaniAiBrain()
+    private val aiBrain by lazy { SupramaniAiBrain(applicationContext) }
 
     private lateinit var prefsRepo: PreferencesRepository
     private lateinit var historyRepo: HistoryRepository
@@ -105,17 +110,26 @@ class WakeWordService : Service() {
     private var isPausedByUi = false
     private var isCapturingCommand = false
     private var isHandlingWake = false
+    private var isInConversation = false
+    private var isSpeakingTts = false
+    private var recognizerBusyRetries = 0
+    private var chatFlowState: ChatFlowState = ChatFlowState.Idle
+    private var pendingFollowUpRunnable: Runnable? = null
     private var wakeFlowJob: Job? = null
     private var systemReceiversRegistered = false
     private var networkCallbackRegistered = false
 
     private val commandTimeoutRunnable = Runnable {
-        if (isCapturingCommand) {
+        if (isCapturingCommand && !isSpeakingTts) {
             isCapturingCommand = false
             destroyRecognizer()
-            val msg = "No command heard within ${currentPrefs.listeningTimeoutSeconds}s."
-            setLastError(msg)
-            resumeVoskWake("Resuming offline wake listening")
+            if (isInConversation && !isStopping && !isUserPaused && !isPausedByUi) {
+                scheduleConversationRelisten(delayMs = 450L, status = "Still listening — say \"off\" or \"நிறுத்து\" to exit")
+            } else {
+                val msg = "No command heard within ${currentPrefs.listeningTimeoutSeconds}s."
+                setLastError(msg)
+                resumeVoskWake("Resuming offline wake listening")
+            }
         }
     }
 
@@ -236,8 +250,12 @@ class WakeWordService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 isStopping = true
+                isInConversation = false
+                isSpeakingTts = false
+                chatFlowState = ChatFlowState.Idle
                 wakeFlowJob?.cancel()
                 cancelTimers()
+                runCatching { tts?.stop() }
                 voskEngine.pauseAndReleaseMic()
                 destroyRecognizer()
                 serviceScope.launch {
@@ -252,10 +270,14 @@ class WakeWordService : Service() {
             ACTION_TOGGLE_PAUSE -> {
                 isUserPaused = !isUserPaused
                 if (isUserPaused) {
+                    isInConversation = false
+                    isSpeakingTts = false
+                    chatFlowState = ChatFlowState.Idle
                     wakeFlowJob?.cancel()
                     isHandlingWake = false
                     isCapturingCommand = false
                     cancelTimers()
+                    runCatching { tts?.stop() }
                     voskEngine.pauseAndReleaseMic()
                     destroyRecognizer()
                     updateStatus(WakeEngineMode.PAUSED, "Paused by user — tap Resume to listen")
@@ -266,10 +288,14 @@ class WakeWordService : Service() {
             }
             ACTION_PAUSE -> {
                 isPausedByUi = true
+                isInConversation = false
+                isSpeakingTts = false
+                chatFlowState = ChatFlowState.Idle
                 wakeFlowJob?.cancel()
                 isHandlingWake = false
                 isCapturingCommand = false
                 cancelTimers()
+                runCatching { tts?.stop() }
                 voskEngine.pauseAndReleaseMic()
                 destroyRecognizer()
                 updateStatus(WakeEngineMode.PAUSED, "Handed off to active app screen")
@@ -347,10 +373,29 @@ class WakeWordService : Service() {
     }
 
     private fun canRunWakeLoop(): Boolean =
-        !isStopping && !isUserPaused && !isPausedByUi && !isCapturingCommand && !isHandlingWake && hasMicPermission()
+        !isStopping && !isUserPaused && !isPausedByUi && !isCapturingCommand &&
+            !isHandlingWake && !isInConversation && !isSpeakingTts && hasMicPermission()
 
     private fun cancelTimers() {
         mainHandler.removeCallbacks(commandTimeoutRunnable)
+        pendingFollowUpRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingFollowUpRunnable = null
+    }
+
+    private fun scheduleConversationRelisten(delayMs: Long = 350L, status: String? = null) {
+        if (!isInConversation || isStopping || isUserPaused || isPausedByUi || isSpeakingTts) return
+        pendingFollowUpRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!status.isNullOrBlank()) {
+            updateStatus(WakeEngineMode.COMMAND_CAPTURE, status)
+        }
+        val runnable = Runnable {
+            pendingFollowUpRunnable = null
+            if (isInConversation && !isStopping && !isUserPaused && !isPausedByUi && !isSpeakingTts) {
+                startCommandRecognition(locale = primaryCommandLocale(), allowFallbackLocale = true)
+            }
+        }
+        pendingFollowUpRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs)
     }
 
     private fun startVoskWakeLoop() {
@@ -362,6 +407,9 @@ class WakeWordService : Service() {
     private fun resumeVoskWake(message: String) {
         isHandlingWake = false
         isCapturingCommand = false
+        isInConversation = false
+        chatFlowState = ChatFlowState.Idle
+        recognizerBusyRetries = 0
         if (canRunWakeLoop()) {
             updateStatus(WakeEngineMode.OFFLINE_KEYWORD_GATE, message)
             voskEngine.start(currentPrefs.wakeSensitivity)
@@ -409,10 +457,14 @@ class WakeWordService : Service() {
 
     private fun triggerPromptAndListen(trailingCommand: String, matchedPhrase: String) {
         isHandlingWake = true
+        isInConversation = true
+        chatFlowState = ChatFlowState.Idle
+        recognizerBusyRetries = 0
         wakeFlowJob?.cancel()
         wakeFlowJob = serviceScope.launch {
             // 1. Release Vosk AudioRecord cleanly BEFORE opening SpeechRecognizer or TTS prompt.
             voskEngine.pauseAndAwaitMicRelease()
+            destroyRecognizer()
             _diagnostics.update {
                 it.copy(
                     activeWakePhrase = matchedPhrase,
@@ -421,7 +473,7 @@ class WakeWordService : Service() {
                 )
             }
 
-            // 2. Beep ONCE.
+            // 2. Beep ONCE on initial wake activation.
             playSingleBeep()
 
             if (trailingCommand.isNotBlank()) {
@@ -430,33 +482,29 @@ class WakeWordService : Service() {
                 return@launch
             }
 
-            // 3. Say "சொல்லுங்க" (with safety fallback so it never hangs if TTS fails).
+            // 3. Say "சொல்லுங்க" while mic is completely closed, then start continuous conversation.
             updateStatus(WakeEngineMode.SPEAKING_REPLY, "சொல்லுங்க...")
             delay(90L)
             speakSollungaAndThen {
-                mainHandler.postDelayed({
-                    if (!isStopping && !isUserPaused && !isPausedByUi) {
-                        isHandlingWake = false
-                        startCommandRecognition(
-                            locale = primaryCommandLocale(),
-                            allowFallbackLocale = true,
-                        )
-                    } else {
-                        isHandlingWake = false
-                    }
-                }, 180L)
+                isHandlingWake = false
+                if (isInConversation && !isStopping && !isUserPaused && !isPausedByUi) {
+                    startCommandRecognition(
+                        locale = primaryCommandLocale(),
+                        allowFallbackLocale = true,
+                    )
+                }
             }
         }
     }
 
     private fun primaryCommandLocale(): String =
-        if (currentPrefs.voiceLanguage == com.example.core.VoiceLanguage.TAMIL) "ta-IN" else "en-IN"
+        if (currentPrefs.voiceLanguage == VoiceLanguage.TAMIL) "ta-IN" else "en-IN"
 
     private fun companionLocale(locale: String): String =
         if (locale.equals("ta-IN", ignoreCase = true)) "en-IN" else "ta-IN"
 
     private fun startCommandRecognition(locale: String, allowFallbackLocale: Boolean) {
-        if (isStopping || isUserPaused || isPausedByUi) return
+        if (isStopping || isUserPaused || isPausedByUi || isSpeakingTts) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             val msg = "Android SpeechRecognizer is unavailable on this device."
             setLastError(msg)
@@ -465,7 +513,14 @@ class WakeWordService : Service() {
         }
 
         isCapturingCommand = true
-        updateStatus(WakeEngineMode.COMMAND_CAPTURE, "Listening command ($locale + ${companionLocale(locale)})...")
+        val modeLabel = if (chatFlowState != ChatFlowState.Idle) {
+            "Chat flow listening ($locale)..."
+        } else if (isInConversation) {
+            "Conversation active ($locale) — say \"off\" or \"நிறுத்து\" to exit"
+        } else {
+            "Listening command ($locale + ${companionLocale(locale)})..."
+        }
+        updateStatus(WakeEngineMode.COMMAND_CAPTURE, modeLabel)
         mainHandler.removeCallbacks(commandTimeoutRunnable)
         mainHandler.postDelayed(commandTimeoutRunnable, currentPrefs.listeningTimeoutSeconds * 1000L)
 
@@ -498,15 +553,33 @@ class WakeWordService : Service() {
                     _wakeRms.value = 0f
                     destroyRecognizer()
 
+                    if (isSpeakingTts || isStopping || isUserPaused || isPausedByUi) return
+
                     val shouldFallback = allowFallbackLocale && (
                         error == SpeechRecognizer.ERROR_NO_MATCH ||
                             error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                             error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
                         )
-                    if (shouldFallback && !isStopping && !isUserPaused && !isPausedByUi) {
+                    if (shouldFallback) {
                         val alt = companionLocale(locale)
                         updateStatus(WakeEngineMode.COMMAND_CAPTURE, "Retrying command in $alt...")
                         startCommandRecognition(locale = alt, allowFallbackLocale = false)
+                        return
+                    }
+
+                    // Keep continuous conversation alive on silence / no-match until user says "off" or "நிறுத்து".
+                    if (isInConversation && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_CLIENT)) {
+                        recognizerBusyRetries = 0
+                        scheduleConversationRelisten(
+                            delayMs = 500L,
+                            status = "Listening — say \"off\" or \"நிறுத்து\" to exit",
+                        )
+                        return
+                    }
+
+                    if (isInConversation && error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && recognizerBusyRetries < 3) {
+                        recognizerBusyRetries += 1
+                        scheduleConversationRelisten(delayMs = 900L, status = "Mic busy — retrying...")
                         return
                     }
 
@@ -519,6 +592,7 @@ class WakeWordService : Service() {
                     mainHandler.removeCallbacks(commandTimeoutRunnable)
                     isCapturingCommand = false
                     _wakeRms.value = 0f
+                    recognizerBusyRetries = 0
                     destroyRecognizer()
 
                     val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
@@ -531,6 +605,11 @@ class WakeWordService : Service() {
                     } else if (allowFallbackLocale) {
                         val alt = companionLocale(locale)
                         startCommandRecognition(locale = alt, allowFallbackLocale = false)
+                    } else if (isInConversation) {
+                        scheduleConversationRelisten(
+                            delayMs = 450L,
+                            status = "Listening — say \"off\" or \"நிறுத்து\" to exit",
+                        )
                     } else {
                         val msg = "No command heard ($locale / ${companionLocale(locale)})."
                         setLastError(msg)
@@ -563,10 +642,15 @@ class WakeWordService : Service() {
 
     /**
      * Prefers the first candidate that matches a known offline Tamil/English command (e.g., "கேமரா"),
-     * otherwise falls back to the top SpeechRecognizer hypothesis.
+     * exit phrase ("off"/"நிறுத்து"), or confirmation word ("yes"/"ஆம்") during an active chat flow.
      */
     private fun pickBestCommandCandidate(candidates: List<String>): String {
         if (candidates.isEmpty()) return ""
+        if (chatFlowState is ChatFlowState.AwaitingConfirmation) {
+            candidates.firstOrNull { ChatComposeFlow.isExplicitYes(it) || ChatComposeFlow.isExplicitCancel(it) }
+                ?.let { return it }
+        }
+        candidates.firstOrNull { ChatComposeFlow.isConversationExit(it) }?.let { return it }
         return candidates.firstOrNull { OfflineCommandParser.parse(it) != null } ?: candidates.first()
     }
 
@@ -575,6 +659,99 @@ class WakeWordService : Service() {
         _diagnostics.update { it.copy(lastHeardCommand = utterance, lastHeardText = utterance) }
 
         serviceScope.launch {
+            // 1. Explicit conversation exit ("off", "நிறுத்து", etc.) always works immediately, even mid-chat-flow.
+            if (ChatComposeFlow.isConversationExit(utterance)) {
+                val lowered = utterance.lowercase()
+                val fullStop = lowered.contains("stop listening") || lowered.contains("stop supramani")
+                isInConversation = false
+                chatFlowState = ChatFlowState.Idle
+                val useTa = currentPrefs.voiceLanguage == VoiceLanguage.TAMIL || utterance.contains("நிறுத்து")
+                val reply = if (fullStop) {
+                    if (useTa) "சரி, நிறுத்துகிறேன்." else "Sari, listening stop panren."
+                } else {
+                    if (useTa) "சரி, உரையாடல் முடிந்தது. தேவைப்பட்டால் ஹே சுப்ரமணி என்று சொல்லுங்கள்."
+                    else "Conversation off. Say Hey Supramani anytime."
+                }
+                _diagnostics.update { it.copy(lastActionResult = if (fullStop) "Service stopped" else "Conversation ended") }
+                recordHistory(utterance, reply, "Stop", if (fullStop) "stop_listening" else "conversation_off", CommandStatus.SUCCESS)
+                if (fullStop) {
+                    isStopping = true
+                    speakPromptThen(reply, useTamil = useTa) {
+                        updateStatus(WakeEngineMode.STOPPED, "Stopped by voice command", running = false)
+                        stopSelf()
+                    }
+                } else {
+                    speakPromptThen(reply, useTamil = useTa) {
+                        resumeVoskWake("Offline Vosk listening for \"Hey Supramani\"")
+                    }
+                }
+                return@launch
+            }
+
+            // 2. Interactive chat/messaging flow (ask who -> ask what -> read back -> send only on yes).
+            val chatResult = ChatComposeFlow.handleUtterance(
+                currentState = chatFlowState,
+                rawUtterance = utterance,
+                language = currentPrefs.voiceLanguage,
+                contactLookup = { query ->
+                    ContactResolver.findContacts(this@WakeWordService, query)
+                        .firstOrNull()
+                        ?.let { it.displayName to it.phoneNumber }
+                },
+            )
+            when (chatResult) {
+                is ChatFlowResult.Prompt -> {
+                    chatFlowState = chatResult.newState
+                    val summary = chatResult.readBackSummary ?: chatResult.spokenReply
+                    _diagnostics.update { it.copy(lastActionResult = summary) }
+                    recordHistory(
+                        utterance,
+                        chatResult.spokenReply,
+                        "Message",
+                        if (chatResult.newState is ChatFlowState.AwaitingConfirmation) "chat_read_back" else "chat_prompt",
+                        if (chatResult.newState is ChatFlowState.AwaitingConfirmation) CommandStatus.PENDING_CONFIRMATION else CommandStatus.CLARIFICATION,
+                    )
+                    speakPromptThen(chatResult.spokenReply, useTamil = chatResult.useTamil) {
+                        continueConversationOrResume("Waiting for your reply...")
+                    }
+                    return@launch
+                }
+                is ChatFlowResult.ExecuteSend -> {
+                    chatFlowState = ChatFlowState.Idle
+                    val outcome = actionExecutor.execute(chatResult.action)
+                    val spoken = if (outcome.success) chatResult.spokenReply else outcome.message
+                    _diagnostics.update {
+                        it.copy(
+                            lastActionResult = outcome.message,
+                            lastError = if (outcome.success) null else outcome.message,
+                        )
+                    }
+                    recordHistory(
+                        utterance,
+                        spoken,
+                        "Message",
+                        outcome.actionLabel,
+                        if (outcome.success) CommandStatus.SUCCESS else CommandStatus.FAILED,
+                        if (outcome.success) null else outcome.message,
+                    )
+                    speakPromptThen(spoken, useTamil = chatResult.useTamil) {
+                        continueConversationOrResume("Conversation active — say \"off\" or \"நிறுத்து\" to exit")
+                    }
+                    return@launch
+                }
+                is ChatFlowResult.Cancelled -> {
+                    chatFlowState = ChatFlowState.Idle
+                    _diagnostics.update { it.copy(lastActionResult = "Message cancelled") }
+                    recordHistory(utterance, chatResult.spokenReply, "Message", "chat_cancelled", CommandStatus.CANCELLED)
+                    speakPromptThen(chatResult.spokenReply, useTamil = chatResult.useTamil) {
+                        continueConversationOrResume("Conversation active — say \"off\" or \"நிறுத்து\" to exit")
+                    }
+                    return@launch
+                }
+                ChatFlowResult.NotHandled -> Unit
+            }
+
+            // 3. Offline deterministic parser (Tamil & English app names, nav, volume, battery, alarms).
             val offlineDecision = OfflineCommandParser.parse(utterance)
             if (offlineDecision != null) {
                 executeDecisionInBackground(utterance, offlineDecision, sourceTag = "Offline")
@@ -582,10 +759,12 @@ class WakeWordService : Service() {
             }
 
             if (!isNetworkConnected()) {
-                val msg = "Internet illa. App open (கேமரா/Camera), Back, Home, Volume, Battery, Wi-Fi commands offline-la work aagum."
+                val msg = "Internet illa. App open (கேமரா/Camera), Back, Home, Volume, Battery, Wi-Fi, Message commands offline-la work aagum."
                 setLastError("Offline: '$utterance' didn't match a local command.")
                 recordHistory(utterance, msg, "Chat", "offline_fallback", CommandStatus.FAILED, "Offline")
-                speakPromptThen(msg, useTamil = false) { resumeAfterTurn("Offline Vosk wake active") }
+                speakPromptThen(msg, useTamil = false) {
+                    continueConversationOrResume("Conversation active — offline mode")
+                }
                 return@launch
             }
 
@@ -595,6 +774,46 @@ class WakeWordService : Service() {
                     language = currentPrefs.voiceLanguage,
                     installedAppsHint = actionExecutor.listInstalledAppLabels(),
                 )
+                // Safety rule: if Gemini produces ComposeSms/ComposeWhatsApp directly, route through spoken read-back + yes confirmation.
+                val msgAction = decision.action
+                if (msgAction is DeviceAction.ComposeWhatsApp || msgAction is DeviceAction.ComposeSms) {
+                    val channel = if (msgAction is DeviceAction.ComposeSms) {
+                        com.example.core.MessageChannel.SMS
+                    } else {
+                        com.example.core.MessageChannel.WHATSAPP
+                    }
+                    val query = when (msgAction) {
+                        is DeviceAction.ComposeWhatsApp -> msgAction.contactQuery
+                        is DeviceAction.ComposeSms -> msgAction.contactQuery
+                        else -> ""
+                    }
+                    val body = when (msgAction) {
+                        is DeviceAction.ComposeWhatsApp -> msgAction.messageBody
+                        is DeviceAction.ComposeSms -> msgAction.messageBody
+                        else -> ""
+                    }
+                    val match = ContactResolver.findContacts(this@WakeWordService, query).firstOrNull()
+                    val displayName = match?.displayName ?: query
+                    val (prompt, useTa) = ChatComposeFlow.buildConfirmationPrompt(
+                        channel = channel,
+                        displayName = displayName,
+                        message = body,
+                        language = currentPrefs.voiceLanguage,
+                    )
+                    chatFlowState = ChatFlowState.AwaitingConfirmation(
+                        channel = channel,
+                        recipient = query,
+                        resolvedName = displayName,
+                        resolvedNumber = match?.phoneNumber,
+                        message = body,
+                    )
+                    _diagnostics.update { it.copy(lastActionResult = "${channel.label} to $displayName: \"$body\"") }
+                    recordHistory(utterance, prompt, "Message", "chat_read_back", CommandStatus.PENDING_CONFIRMATION)
+                    speakPromptThen(prompt, useTamil = useTa) {
+                        continueConversationOrResume("Say yes to send or no to cancel")
+                    }
+                    return@launch
+                }
                 executeDecisionInBackground(utterance, decision, sourceTag = "Gemini")
             } catch (e: Exception) {
                 Log.e(TAG, "Background AI failed", e)
@@ -602,7 +821,7 @@ class WakeWordService : Service() {
                 setLastError("AI error: $msg")
                 recordHistory(utterance, msg, "Chat", "bg_ai_error", CommandStatus.FAILED, msg)
                 speakPromptThen("Sorry, adha process panna mudiyala.", useTamil = false) {
-                    resumeAfterTurn("Offline Vosk wake active")
+                    continueConversationOrResume("Conversation active — say \"off\" or \"நிறுத்து\" to exit")
                 }
             }
         }
@@ -614,12 +833,12 @@ class WakeWordService : Service() {
         sourceTag: String,
     ) {
         if (decision.action is DeviceAction.StopListening) {
-            isStopping = true
-            _diagnostics.update { it.copy(lastActionResult = "Stopped listening") }
-            recordHistory(utterance, decision.reply, decision.category.label, "stop_listening", CommandStatus.SUCCESS)
+            isInConversation = false
+            chatFlowState = ChatFlowState.Idle
+            _diagnostics.update { it.copy(lastActionResult = "Conversation ended") }
+            recordHistory(utterance, decision.reply, decision.category.label, "conversation_off", CommandStatus.SUCCESS)
             speakPromptThen(decision.reply, useTamil = false) {
-                updateStatus(WakeEngineMode.STOPPED, "Stopped by voice command", running = false)
-                stopSelf()
+                resumeVoskWake("Offline Vosk listening for \"Hey Supramani\"")
             }
             return
         }
@@ -629,7 +848,7 @@ class WakeWordService : Service() {
             recordHistory(utterance, decision.reply, decision.category.label, "confirm_notification", CommandStatus.PENDING_CONFIRMATION)
             postConfirmationNotification(this, utterance, decision.confirmationPrompt ?: decision.reply)
             speakPromptThen("${decision.reply} Notification tap panni confirm pannunga.", useTamil = false) {
-                resumeAfterTurn("Awaiting your tap on confirmation notification")
+                continueConversationOrResume("Awaiting confirmation • say \"off\" to exit")
             }
             return
         }
@@ -637,7 +856,10 @@ class WakeWordService : Service() {
         if (decision.action is DeviceAction.None) {
             _diagnostics.update { it.copy(lastActionResult = decision.reply) }
             recordHistory(utterance, decision.reply, decision.category.label, sourceTag, CommandStatus.SUCCESS)
-            speakPromptThen(decision.reply, useTamil = false) { resumeAfterTurn("Offline Vosk wake active") }
+            val useTa = currentPrefs.voiceLanguage == VoiceLanguage.TAMIL
+            speakPromptThen(decision.reply, useTamil = useTa) {
+                continueConversationOrResume("Conversation active — say \"off\" or \"நிறுத்து\" to exit")
+            }
             return
         }
 
@@ -661,13 +883,26 @@ class WakeWordService : Service() {
             if (outcome.success) CommandStatus.SUCCESS else CommandStatus.FAILED,
             if (outcome.success) null else outcome.message,
         )
-        speakPromptThen(spoken, useTamil = false) { resumeAfterTurn("Offline Vosk wake active") }
+        speakPromptThen(spoken, useTamil = false) {
+            continueConversationOrResume("Conversation active — say \"off\" or \"நிறுத்து\" to exit")
+        }
+    }
+
+    private fun continueConversationOrResume(status: String) {
+        if (isStopping || isUserPaused || isPausedByUi) return
+        if (isInConversation) {
+            scheduleConversationRelisten(delayMs = 250L, status = status)
+        } else {
+            resumeAfterTurn("Offline Vosk wake active")
+        }
     }
 
     private fun resumeAfterTurn(message: String) {
         if (currentPrefs.autoResumeListening && !isStopping && !isUserPaused && !isPausedByUi) {
             resumeVoskWake(message)
         } else {
+            isInConversation = false
+            chatFlowState = ChatFlowState.Idle
             updateStatus(WakeEngineMode.PAUSED, "Auto-resume disabled — tap mic or notification")
         }
     }
@@ -683,18 +918,29 @@ class WakeWordService : Service() {
     }
 
     private fun speakSollungaAndThen(onDone: () -> Unit) {
+        // Ensure mic is completely closed before TTS speaks so it can never listen to itself.
+        cancelTimers()
+        isCapturingCommand = false
+        destroyRecognizer()
         if (!currentPrefs.speakResponses || !ttsReady) {
+            isSpeakingTts = false
             mainHandler.post(onDone)
             return
         }
+        isSpeakingTts = true
         val completed = AtomicBoolean(false)
         val finishOnce = {
             if (completed.compareAndSet(false, true)) {
-                mainHandler.post(onDone)
+                mainHandler.postDelayed({
+                    isSpeakingTts = false
+                    if (!isStopping && !isUserPaused && !isPausedByUi) {
+                        onDone()
+                    }
+                }, TTS_ECHO_COOLDOWN_MS)
             }
         }
         // Hard safety timeout so TTS quirks can never leave the assistant stuck before listening.
-        mainHandler.postDelayed(finishOnce, 2000L)
+        mainHandler.postDelayed(finishOnce, 2600L)
 
         val utteranceId = "sollunga_${UUID.randomUUID()}"
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -726,18 +972,30 @@ class WakeWordService : Service() {
     }
 
     private fun speakPromptThen(text: String, useTamil: Boolean, onDone: () -> Unit) {
+        // Guarantee BOTH Vosk and SpeechRecognizer are stopped while speaking TTS.
+        cancelTimers()
+        isCapturingCommand = false
+        destroyRecognizer()
         if (!currentPrefs.speakResponses || !ttsReady || text.isBlank()) {
+            isSpeakingTts = false
             mainHandler.post(onDone)
             return
         }
+        isSpeakingTts = true
         updateStatus(WakeEngineMode.SPEAKING_REPLY, text)
         val completed = AtomicBoolean(false)
         val finishOnce = {
             if (completed.compareAndSet(false, true)) {
-                mainHandler.post(onDone)
+                mainHandler.postDelayed({
+                    isSpeakingTts = false
+                    if (!isStopping && !isUserPaused && !isPausedByUi) {
+                        onDone()
+                    }
+                }, TTS_ECHO_COOLDOWN_MS)
             }
         }
-        mainHandler.postDelayed(finishOnce, 8000L)
+        val estimatedTimeoutMs = (text.length * 95L).coerceIn(3500L, 20000L)
+        mainHandler.postDelayed(finishOnce, estimatedTimeoutMs)
         val utteranceId = UUID.randomUUID().toString()
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) = Unit
@@ -894,10 +1152,14 @@ class WakeWordService : Service() {
             }
         }
         isStopping = true
+        isInConversation = false
+        isSpeakingTts = false
+        chatFlowState = ChatFlowState.Idle
         wakeFlowJob?.cancel()
         cancelTimers()
         voskEngine.release()
         destroyRecognizer()
+        tts?.stop()
         tts?.shutdown()
         tts = null
         toneGenerator?.release()
@@ -923,6 +1185,7 @@ class WakeWordService : Service() {
     }
 
     companion object {
+        private const val TTS_ECHO_COOLDOWN_MS = 350L
         const val CHANNEL_ID = "supramani_wake_channel"
         const val CONFIRM_CHANNEL_ID = "supramani_confirm_channel"
         const val NOTIFICATION_ID = 4109

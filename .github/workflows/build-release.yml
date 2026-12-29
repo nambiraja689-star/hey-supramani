@@ -77,8 +77,17 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x ./gradlew
 
+      - name: Verify app/google-services.json matches package name
+        run: |
+          set -euo pipefail
+          test -f app/google-services.json || { echo "::error::Missing app/google-services.json"; exit 1; }
+          grep -q '"com.aistudio.heysupramani.kqvrmt"' app/google-services.json || {
+            echo "::error::app/google-services.json does not contain com.aistudio.heysupramani.kqvrmt"
+            exit 1
+          }
+
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests com.example.WakeWordMatcherTest --tests com.example.OfflineAndBackgroundTest --tests com.example.SecurityAndVoiceTest --tests com.example.VoskAndTamilCommandsTest
+        run: ./gradlew :app:testDebugUnitTest --tests com.example.WakeWordMatcherTest --tests com.example.OfflineAndBackgroundTest --tests com.example.SecurityAndVoiceTest --tests com.example.VoskAndTamilCommandsTest --tests com.example.ConversationAndChatFlowTest
 
       - name: Build signed release APK
         env:

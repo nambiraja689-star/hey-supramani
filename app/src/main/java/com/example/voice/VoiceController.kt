@@ -54,16 +54,16 @@ class VoiceController(
                         }
 
                         override fun onDone(utteranceId: String?) {
-                            mainHandler.post { onSpeakingStateChanged(false) }
+                            mainHandler.postDelayed({ onSpeakingStateChanged(false) }, 350L)
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            mainHandler.post { onSpeakingStateChanged(false) }
+                            mainHandler.postDelayed({ onSpeakingStateChanged(false) }, 250L)
                         }
 
                         override fun onError(utteranceId: String?, errorCode: Int) {
-                            mainHandler.post { onSpeakingStateChanged(false) }
+                            mainHandler.postDelayed({ onSpeakingStateChanged(false) }, 250L)
                         }
                     })
                 }
@@ -200,8 +200,16 @@ class VoiceController(
     fun speak(text: String, language: VoiceLanguage, speechRate: Float, enabled: Boolean) {
         if (!enabled || text.isBlank()) return
         mainHandler.post {
-            if (!ttsReady) return@post
+            // Always close active SpeechRecognizer BEFORE speaking so the assistant never hears itself.
+            destroyRecognizerInternal()
+            isListeningActive = false
+            onRmsChanged(0f)
+            if (!ttsReady) {
+                onSpeakingStateChanged(false)
+                return@post
+            }
             try {
+                onSpeakingStateChanged(true)
                 val desiredLocale = Locale.forLanguageTag(language.ttsLanguageTag)
                 val result = tts?.setLanguage(desiredLocale)
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -210,7 +218,10 @@ class VoiceController(
                 tts?.setSpeechRate(speechRate.coerceIn(0.75f, 1.4f))
                 tts?.setPitch(1.0f)
                 val utteranceId = UUID.randomUUID().toString()
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+                if (queued != TextToSpeech.SUCCESS) {
+                    onSpeakingStateChanged(false)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "TTS speak failed", e)
                 onSpeakingStateChanged(false)

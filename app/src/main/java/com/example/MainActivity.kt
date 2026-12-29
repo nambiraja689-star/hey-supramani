@@ -410,7 +410,7 @@ private fun HeySupramaniApp(viewModel: SupramaniViewModel) {
                             onMicClick = handleMicAction,
                             onToggleWake = handleWakeToggle,
                             onSelectLanguage = viewModel::setVoiceLanguage,
-                            onSubmitText = viewModel::submitUserUtterance,
+                            onSubmitText = { viewModel.submitUserUtterance(it) },
                             onConfirmAction = viewModel::confirmPendingAction,
                             onCancelAction = viewModel::cancelPendingAction,
                             onSelectContact = viewModel::selectDisambiguatedContact,

@@ -24,37 +24,68 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
 
-      - name: Install Android SDK 37
+      - name: Install Android SDK 37 platform & build tools
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: current
 
-      - name: Generate debug keystore if missing
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Generate temporary debug keystore if missing
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build debug APK
+      - name: Verify app/google-services.json matches package name
         run: |
-          if [ -f gradlew ]; then
-            chmod +x gradlew
-            ./gradlew :app:assembleDebug --no-daemon
-          else
-            gradle :app:assembleDebug --no-daemon
-          fi
+          set -euo pipefail
+          test -f app/google-services.json || { echo "::error::Missing app/google-services.json"; exit 1; }
+          grep -q '"com.aistudio.heysupramani.kqvrmt"' app/google-services.json || {
+            echo "::error::app/google-services.json does not contain com.aistudio.heysupramani.kqvrmt"
+            exit 1
+          }
+          echo "Verified app/google-services.json for com.aistudio.heysupramani.kqvrmt"
 
-      - name: Upload debug APK
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --tests com.example.WakeWordMatcherTest --tests com.example.OfflineAndBackgroundTest --tests com.example.SecurityAndVoiceTest --tests com.example.VoskAndTamilCommandsTest --tests com.example.ConversationAndChatFlowTest
+
+      - name: Build arm64-v8a debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Verify APK & copy for download
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          OUT="hey-supramani-debug-arm64.apk"
+          cp "$APK" "$OUT"
+          BT_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          ls -lh "$OUT"
+          unzip -tq "$OUT"
+          "$BT_DIR/apksigner" verify --min-sdk-version 24 "$OUT"
+          "$BT_DIR/aapt2" dump badging "$OUT" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|native-code:)"
+          "$BT_DIR/aapt2" dump resources "$OUT" | grep -q "google_app_id" && echo "FIREBASE_RES_OK: google_app_id bundled" || {
+            echo "::error::google_app_id resource missing from debug APK!"
+            exit 1
+          }
+
+      - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: hey-supramani-debug-arm64
-          path: app/build/outputs/apk/debug/*.apk
+          path: hey-supramani-debug-arm64.apk
           if-no-files-found: error
+          retention-days: 30

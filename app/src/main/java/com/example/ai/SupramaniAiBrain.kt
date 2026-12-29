@@ -1,11 +1,14 @@
 package com.example.ai
 
+import android.content.Context
 import android.util.Log
 import com.example.core.AiDecision
 import com.example.core.CommandCategory
 import com.example.core.DeviceAction
 import com.example.core.VoiceLanguage
+import com.example.core.configureAppCheck
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -75,7 +78,7 @@ private val ALLOWLISTED_ACTIONS = listOf(
     "stop_listening",
 )
 
-class SupramaniAiBrain {
+class SupramaniAiBrain(private val context: Context? = null) {
 
     private val sessionHistory = mutableListOf<Content>()
 
@@ -189,6 +192,7 @@ class SupramaniAiBrain {
         language: VoiceLanguage,
         installedAppsHint: List<String>,
     ): AiDecision {
+        ensureFirebaseReady()
         val contextualPrompt = buildString {
             append("[Preferred voice style: ${language.displayLabel}. ${language.promptHint}]\n")
             if (installedAppsHint.isNotEmpty()) {
@@ -365,6 +369,22 @@ class SupramaniAiBrain {
                 TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
         }
         return false
+    }
+
+    private fun ensureFirebaseReady() {
+        val ctx = context?.applicationContext
+        if (ctx != null && FirebaseApp.getApps(ctx).isEmpty()) {
+            configureAppCheck(ctx, null)
+        }
+        try {
+            FirebaseApp.getInstance()
+        } catch (e: IllegalStateException) {
+            throw IllegalStateException(
+                "Firebase is not initialized. Confirm app/google-services.json matches " +
+                    "com.aistudio.heysupramani.kqvrmt and rebuild with the google-services plugin.",
+                e,
+            )
+        }
     }
 
     private suspend fun <T> runWithFallback(

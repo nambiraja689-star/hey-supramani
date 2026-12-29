@@ -11,6 +11,9 @@ import com.example.ai.SupramaniAiBrain
 import com.example.core.AssistantPhase
 import com.example.core.AssistantPreferences
 import com.example.core.BackgroundDiagnostics
+import com.example.core.ChatComposeFlow
+import com.example.core.ChatFlowResult
+import com.example.core.ChatFlowState
 import com.example.core.ChatMessage
 import com.example.core.CommandCategory
 import com.example.core.CommandStatus
@@ -21,6 +24,7 @@ import com.example.core.DeviceAction
 import com.example.core.DeviceTestItem
 import com.example.core.DeviceTestStatus
 import com.example.core.MainTab
+import com.example.core.MessageChannel
 import com.example.core.OfflineCommandParser
 import com.example.core.PendingConfirmation
 import com.example.core.PermissionSnapshot
@@ -56,10 +60,13 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
     private val appContext = application.applicationContext
     private val preferencesRepo = PreferencesRepository(appContext)
     private val historyRepo = HistoryRepository(AppDatabase.getInstance(appContext).historyDao())
-    private val aiBrain = SupramaniAiBrain()
+    private val aiBrain by lazy { SupramaniAiBrain(appContext) }
     private val actionExecutor = DeviceActionExecutor(appContext)
     private val localWakeMatcher = WakeWordMatcher()
     private val speakerProfile = SpeakerProfileManager(appContext)
+    private var chatFlowState: ChatFlowState = ChatFlowState.Idle
+    private var voiceConversationActive: Boolean = false
+    private var lastTurnWasVoice: Boolean = false
 
     private val _selectedTab = MutableStateFlow(MainTab.SETTINGS)
     val selectedTab: StateFlow<MainTab> = _selectedTab.asStateFlow()
@@ -172,7 +179,7 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
             initialValue = DEFAULT_BACKGROUND_TESTS,
         )
 
-    private val voiceController = VoiceController(
+    private val voiceController: VoiceController = VoiceController(
         context = appContext,
         onRmsChanged = { rms -> _rmsAmplitude.value = rms },
         onPartialResult = { partial ->
@@ -190,8 +197,15 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
         },
         onSpeakingStateChanged = { speaking ->
             if (speaking) {
+                voiceController.stopListening()
                 _phase.value = AssistantPhase.SPEAKING
             } else if (_phase.value == AssistantPhase.SPEAKING) {
+                if (voiceConversationActive && _permissions.value.microphoneGranted) {
+                    _liveTranscript.value = ""
+                    _phase.value = AssistantPhase.LISTENING
+                    voiceController.startListening(preferences.value.voiceLanguage)
+                    return@VoiceController
+                }
                 _phase.value = when {
                     _pendingConfirmation.value != null -> AssistantPhase.AWAITING_CONFIRMATION
                     wakeServiceRunning.value -> AssistantPhase.WAKE_LISTENING
@@ -284,6 +298,8 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
         }
         _errorBanner.value = null
         _liveTranscript.value = ""
+        voiceConversationActive = true
+        lastTurnWasVoice = true
         WakeWordService.pause(appContext)
         voiceController.stopSpeaking()
         voiceController.playActivationChime(preferences.value.activationChime)
@@ -292,6 +308,8 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun stopActiveVoice() {
+        voiceConversationActive = false
+        lastTurnWasVoice = false
         voiceController.stopListening()
         voiceController.stopSpeaking()
         _rmsAmplitude.value = 0f
@@ -306,8 +324,25 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun handleFinalTranscript(transcript: String) {
+        lastTurnWasVoice = true
+        if (ChatComposeFlow.isConversationExit(transcript)) {
+            voiceConversationActive = false
+            chatFlowState = ChatFlowState.Idle
+            _pendingConfirmation.value = null
+            appendUserMessage(transcript, CommandCategory.STOP)
+            val reply = if (preferences.value.voiceLanguage == VoiceLanguage.TAMIL || transcript.contains("நிறுத்து")) {
+                "சரி, உரையாடல் முடிந்தது. தேவைப்பட்டால் ஹே சுப்ரமணி என்று சொல்லுங்கள்."
+            } else {
+                "Conversation off. Say Hey Supramani anytime."
+            }
+            appendAssistantMessage(reply, CommandCategory.STOP, CommandStatus.SUCCESS, "Off")
+            speakReply(reply)
+            return
+        }
         val wakeCheck = localWakeMatcher.evaluate(transcript, enforceCooldown = false)
         if (wakeCheck.isStopCommand) {
+            voiceConversationActive = false
+            chatFlowState = ChatFlowState.Idle
             setWakeWordEnabled(false)
             appendUserMessage(transcript, CommandCategory.STOP)
             val reply = "Sari, listening stop panren. Thevai patta 'Hey Supramani' nu koopidunga."
@@ -321,20 +356,136 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
             transcript
         }
         _liveTranscript.value = effectiveText
-        submitUserUtterance(effectiveText)
+        submitUserUtterance(effectiveText, fromVoice = true)
     }
 
-    fun submitUserUtterance(rawText: String) {
+    fun submitUserUtterance(rawText: String, fromVoice: Boolean = false) {
         val text = rawText.trim()
         if (text.isEmpty()) return
 
+        lastTurnWasVoice = fromVoice
+        if (!fromVoice) {
+            voiceConversationActive = false
+        }
         _errorBanner.value = null
-        _pendingConfirmation.value = null
         voiceController.stopListening()
         appendUserMessage(text, CommandCategory.CHAT)
 
+        if (ChatComposeFlow.isConversationExit(text)) {
+            voiceConversationActive = false
+            chatFlowState = ChatFlowState.Idle
+            _pendingConfirmation.value = null
+            val reply = if (preferences.value.voiceLanguage == VoiceLanguage.TAMIL || text.contains("நிறுத்து")) {
+                "சரி, உரையாடல் முடிந்தது."
+            } else {
+                "Conversation off. Say Hey Supramani anytime."
+            }
+            appendAssistantMessage(reply, CommandCategory.STOP, CommandStatus.SUCCESS, "Off")
+            speakReply(reply)
+            viewModelScope.launch {
+                recordHistory(text, reply, CommandCategory.STOP, "conversation_off", CommandStatus.SUCCESS)
+            }
+            return
+        }
+
+        // Interactive chat/messaging flow: ask who -> ask what -> read back -> send ONLY after explicit yes.
+        val chatResult = ChatComposeFlow.handleUtterance(
+            currentState = chatFlowState,
+            rawUtterance = text,
+            language = preferences.value.voiceLanguage,
+            contactLookup = { query ->
+                ContactResolver.findContacts(appContext, query)
+                    .firstOrNull()
+                    ?.let { it.displayName to it.phoneNumber }
+            },
+        )
+        when (chatResult) {
+            is ChatFlowResult.Prompt -> {
+                chatFlowState = chatResult.newState
+                val state = chatResult.newState
+                if (state is ChatFlowState.AwaitingConfirmation) {
+                    val displayName = state.resolvedName ?: state.recipient
+                    val pendingAction = when (state.channel) {
+                        MessageChannel.WHATSAPP -> DeviceAction.ComposeWhatsApp(
+                            contactQuery = state.recipient,
+                            resolvedName = displayName,
+                            resolvedNumber = state.resolvedNumber,
+                            messageBody = state.message,
+                        )
+                        MessageChannel.SMS -> DeviceAction.ComposeSms(
+                            contactQuery = state.recipient,
+                            resolvedName = displayName,
+                            resolvedNumber = state.resolvedNumber,
+                            messageBody = state.message,
+                        )
+                    }
+                    _pendingConfirmation.value = PendingConfirmation(
+                        title = "Review ${state.channel.label} Message",
+                        readBackText = "To: $displayName\nMessage: \"${state.message}\"",
+                        action = pendingAction,
+                        category = CommandCategory.MESSAGING,
+                        confirmButtonLabel = if (state.channel == MessageChannel.WHATSAPP) "Open WhatsApp" else "Confirm SMS",
+                    )
+                    _phase.value = AssistantPhase.AWAITING_CONFIRMATION
+                } else {
+                    _pendingConfirmation.value = null
+                }
+                appendAssistantMessage(
+                    chatResult.spokenReply,
+                    CommandCategory.MESSAGING,
+                    if (state is ChatFlowState.AwaitingConfirmation) CommandStatus.PENDING_CONFIRMATION else CommandStatus.CLARIFICATION,
+                    if (state is ChatFlowState.AwaitingConfirmation) "Confirm Send" else "Chat Flow",
+                )
+                speakReply(chatResult.spokenReply)
+                viewModelScope.launch {
+                    recordHistory(
+                        text,
+                        chatResult.spokenReply,
+                        CommandCategory.MESSAGING,
+                        if (state is ChatFlowState.AwaitingConfirmation) "chat_read_back" else "chat_prompt",
+                        if (state is ChatFlowState.AwaitingConfirmation) CommandStatus.PENDING_CONFIRMATION else CommandStatus.CLARIFICATION,
+                    )
+                }
+                return
+            }
+            is ChatFlowResult.ExecuteSend -> {
+                chatFlowState = ChatFlowState.Idle
+                _pendingConfirmation.value = null
+                val outcome = actionExecutor.execute(chatResult.action)
+                val status = if (outcome.success) CommandStatus.SUCCESS else CommandStatus.FAILED
+                val finalReply = if (outcome.success) chatResult.spokenReply else outcome.message
+                appendAssistantMessage(finalReply, CommandCategory.MESSAGING, status, outcome.actionLabel)
+                speakReply(finalReply)
+                viewModelScope.launch {
+                    recordHistory(
+                        text,
+                        finalReply,
+                        CommandCategory.MESSAGING,
+                        outcome.actionLabel,
+                        status,
+                        if (outcome.success) null else outcome.message,
+                    )
+                }
+                return
+            }
+            is ChatFlowResult.Cancelled -> {
+                chatFlowState = ChatFlowState.Idle
+                _pendingConfirmation.value = null
+                appendAssistantMessage(chatResult.spokenReply, CommandCategory.MESSAGING, CommandStatus.CANCELLED, "Cancelled")
+                speakReply(chatResult.spokenReply)
+                viewModelScope.launch {
+                    recordHistory(text, chatResult.spokenReply, CommandCategory.MESSAGING, "chat_cancelled", CommandStatus.CANCELLED)
+                }
+                return
+            }
+            ChatFlowResult.NotHandled -> Unit
+        }
+
+        _pendingConfirmation.value = null
+
         val stopCheck = localWakeMatcher.evaluate(text, enforceCooldown = false)
         if (stopCheck.isStopCommand) {
+            voiceConversationActive = false
             setWakeWordEnabled(false)
             val reply = "Sari, wake listening stop panren."
             appendAssistantMessage(reply, CommandCategory.STOP, CommandStatus.SUCCESS, "Stop")
@@ -607,6 +758,7 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun executeConfirmedAction(pending: PendingConfirmation) {
         _pendingConfirmation.value = null
+        chatFlowState = ChatFlowState.Idle
         pinPendingAction = null
         val outcome = actionExecutor.execute(pending.action)
         val status = if (outcome.success) CommandStatus.SUCCESS else CommandStatus.FAILED
@@ -748,6 +900,7 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
     fun cancelPendingAction() {
         val pending = _pendingConfirmation.value ?: return
         _pendingConfirmation.value = null
+        chatFlowState = ChatFlowState.Idle
         val msg = "Cancelled ${pending.title.lowercase()}."
         appendAssistantMessage(msg, pending.category, CommandStatus.CANCELLED, "Cancelled")
         speakReply(msg)
@@ -871,6 +1024,8 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearSessionConversation() {
         aiBrain.clearSession()
+        chatFlowState = ChatFlowState.Idle
+        voiceConversationActive = false
         _pendingConfirmation.value = null
         _liveTranscript.value = ""
         _sessionMessages.value = listOf(
@@ -888,6 +1043,11 @@ class SupramaniViewModel(application: Application) : AndroidViewModel(applicatio
         if (prefs.speakResponses) {
             voiceController.speak(text, prefs.voiceLanguage, prefs.speechRate, enabled = true)
         } else {
+            if (voiceConversationActive && lastTurnWasVoice && _permissions.value.microphoneGranted) {
+                _phase.value = AssistantPhase.LISTENING
+                voiceController.startListening(prefs.voiceLanguage)
+                return
+            }
             _phase.value = when {
                 _pendingConfirmation.value != null -> AssistantPhase.AWAITING_CONFIRMATION
                 wakeServiceRunning.value -> AssistantPhase.WAKE_LISTENING
