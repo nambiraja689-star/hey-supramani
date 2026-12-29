@@ -1,0 +1,77 @@
+name: Build Debug APK (arm64-v8a)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug:
+    name: Build & Upload Debug APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37 platform & build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Generate temporary debug keystore if missing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --tests com.example.WakeWordMatcherTest --tests com.example.OfflineAndBackgroundTest --tests com.example.SecurityAndVoiceTest --tests com.example.VoskAndTamilCommandsTest
+
+      - name: Build arm64-v8a debug APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Verify APK & copy for download
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          OUT="hey-supramani-debug-arm64.apk"
+          cp "$APK" "$OUT"
+          BT_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          ls -lh "$OUT"
+          unzip -tq "$OUT"
+          "$BT_DIR/apksigner" verify --min-sdk-version 24 "$OUT"
+          "$BT_DIR/aapt2" dump badging "$OUT" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|native-code:)"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hey-supramani-debug-arm64
+          path: hey-supramani-debug-arm64.apk
+          if-no-files-found: error
+          retention-days: 30

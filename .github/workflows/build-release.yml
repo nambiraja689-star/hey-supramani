@@ -1,0 +1,141 @@
+name: Build Signed Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-release:
+    name: Build & Verify Signed Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate required signing secrets
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=0
+          if [ -z "$UPLOAD_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing repository secret UPLOAD_KEYSTORE_BASE64. See CLOUD_BUILD_PHONE_GUIDE.md."
+            missing=1
+          fi
+          if [ -z "$STORE_PASSWORD" ]; then
+            echo "::error::Missing repository secret STORE_PASSWORD. See CLOUD_BUILD_PHONE_GUIDE.md."
+            missing=1
+          fi
+          if [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing repository secret KEY_PASSWORD. See CLOUD_BUILD_PHONE_GUIDE.md."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37 platform & build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode upload keystore to temporary runner path
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="$RUNNER_TEMP/my-upload-key.jks"
+          printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" -storepass "$STORE_PASSWORD" -alias upload >/dev/null
+          echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --tests com.example.WakeWordMatcherTest --tests com.example.OfflineAndBackgroundTest --tests com.example.SecurityAndVoiceTest --tests com.example.VoskAndTamilCommandsTest
+
+      - name: Build signed release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify APK integrity, signing, SDK compatibility & permissions
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          REPORT="build-verification-report.txt"
+          BT_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+
+          test -f "$APK"
+
+          {
+            echo "=== HEY SUPRAMANI RELEASE APK VERIFICATION ==="
+            echo "File: $APK"
+            ls -lh "$APK"
+            echo ""
+            echo "=== ZIP INTEGRITY ==="
+            unzip -tq "$APK"
+            echo ""
+            echo "=== ZIPALIGN (16 KB PAGE CHECK) ==="
+            "$BT_DIR/zipalign" -c -P 16 4 "$APK" && echo "ZIPALIGN_OK"
+            echo ""
+            echo "=== APKSIGNER CERTIFICATE & SCHEMES (minSdk 24) ==="
+            "$BT_DIR/apksigner" verify --min-sdk-version 24 --verbose --print-certs "$APK"
+            echo ""
+            echo "=== PACKAGE & SDK METADATA ==="
+            "$BT_DIR/aapt2" dump badging "$APK" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|application-label:|launchable-activity:|native-code:|application-debuggable)"
+            echo ""
+            echo "=== DECLARED & MERGED PERMISSIONS ==="
+            "$BT_DIR/aapt2" dump permissions "$APK"
+            echo ""
+            echo "=== RELEASE MANIFEST SECURITY FLAGS ==="
+            "$BT_DIR/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "debuggable|allowBackup|usesCleartextTraffic|foregroundServiceType|BIND_ACCESSIBILITY_SERVICE" || true
+          } | tee "$REPORT"
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hey-supramani-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload verification report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-verification-report
+          path: build-verification-report.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Remove temporary upload keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/my-upload-key.jks"

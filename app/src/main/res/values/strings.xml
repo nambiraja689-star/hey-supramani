@@ -1,0 +1,45 @@
+<resources>
+    <string name="app_name">Hey Supramani</string>
+    <string name="brand_title">HEY SUPRAMANI</string>
+    <string name="brand_subtitle">PERSONAL VOICE ASSISTANT</string>
+
+    <!-- Notification Channels & Actions -->
+    <string name="notif_channel_wake_name">Wake-Word Listening</string>
+    <string name="notif_channel_wake_desc">Visible indicator while Hey Supramani listens locally for your wake phrase.</string>
+    <string name="notif_wake_title">Hey Supramani is running in background</string>
+    <string name="notif_wake_text">Say &quot;Hey Supramani&quot; or tap Activate to speak</string>
+    <string name="notif_action_activate">Activate</string>
+    <string name="notif_action_stop">Stop</string>
+    <!-- Accessibility Service -->
+    <string name="accessibility_service_label">Hey Supramani Voice Control</string>
+    <string name="accessibility_service_description">Optional and user-triggered only: performs Back, Home, Recents, scrolling, screenshot, lock screen, and typing into non-password text fields when you explicitly ask by voice. Never monitors screens passively or reads passwords, OTPs, or private messages.</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_core">Core</string>
+    <string name="nav_history">History</string>
+    <string name="nav_controls">Controls</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Status Labels -->
+    <string name="status_online">AI ONLINE</string>
+    <string name="status_offline">OFFLINE</string>
+    <string name="status_idle">STANDBY</string>
+    <string name="status_wake_listening">WAKE ACTIVE</string>
+    <string name="status_listening">LISTENING</string>
+    <string name="status_thinking">THINKING</string>
+    <string name="status_speaking">SPEAKING</string>
+    <string name="status_confirm">CONFIRM ACTION</string>
+    <string name="status_error">ATTENTION</string>
+
+    <!-- Language Labels -->
+    <string name="lang_tanglish">Tanglish</string>
+    <string name="lang_english">English</string>
+    <string name="lang_tamil">தமிழ்</string>
+
+    <!-- Accessibility Content Descriptions -->
+    <string name="cd_mic_orb">Activate Hey Supramani microphone</string>
+    <string name="cd_stop_voice">Stop listening or speaking</string>
+    <string name="cd_send_command">Send typed command</string>
+    <string name="cd_delete_history_item">Delete history entry</string>
+    <string name="cd_clear_search">Clear search</string>
+</resources>

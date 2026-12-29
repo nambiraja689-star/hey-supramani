@@ -1,0 +1,6 @@
+{
+  "name": "Hey Supramani",
+  "description": "Personal multilingual Android AI voice assistant supporting Tamil, English, and Tanglish with custom wake-word listening and safe allowlisted device voice control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
